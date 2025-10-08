@@ -1,0 +1,12 @@
+Flask>=2.2
+flask-cors
+psycopg2-binary
+redis
+sqlalchemy
+openai
+gunicorn
+pytest
+requests
+alembic
+geoalchemy2
+
