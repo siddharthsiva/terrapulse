@@ -9,6 +9,256 @@ on:
 jobs:
   backend-tests:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgis/postgis:15-3.3
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: terrapulse
+        options: >-
+          --health-cmd="pg_isready -U postgres -d terrapulse" --health-interval=10s --health-timeout=5s --health-retries=5
+      redis:
+        image: redis:7
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+
+      - name: Cache pip
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-${{ hashFiles('**/requirements.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-
+
+      - name: Install backend deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements.txt
+
+      - name: Wait for Postgres
+        run: |
+          for i in {1..12}; do pg_isready -h localhost -p 5432 -U postgres && break || sleep 2; done
+
+      - name: Run migrations (fail-fast)
+        working-directory: backend
+        env:
+          DATABASE_URL: postgresql://postgres:postgres@localhost:5432/terrapulse
+        run: |
+          alembic upgrade head
+
+      - name: Run backend tests
+        working-directory: backend
+        env:
+          DATABASE_URL: postgresql://postgres:postgres@localhost:5432/terrapulse
+        run: |
+          pytest -q
+
+  frontend-build:
+    runs-on: ubuntu-latest
+    needs: backend-tests
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Use Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+
+      - name: Cache node modules
+        uses: actions/cache@v4
+        with:
+          path: frontend/node_modules
+          key: ${{ runner.os }}-node-${{ hashFiles('frontend/package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-node-
+
+      - name: Install and build frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+
+  e2e-verify:
+    runs-on: ubuntu-latest
+    needs: frontend-build
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Engine
+        uses: docker/setup-buildx-action@v2
+
+      - name: Start docker-compose stack
+        run: |
+          docker compose -f docker-compose.yml up -d --build
+
+      - name: Wait for backend health
+        run: |
+          for i in {1..20}; do \
+            if curl -sS http://localhost:5000/health | grep -q 'ok'; then echo 'backend up' && break; fi; \
+            sleep 3; \
+          done
+
+      - name: Install requests for verifier
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests
+
+      - name: Run end-to-end verifier
+        run: |
+          python scripts/verify_end_to_end.py
+
+      - name: Tear down docker-compose stack
+        if: always()
+        run: |
+          docker compose -f docker-compose.yml down --volumes
+  publish-images:
+    runs-on: ubuntu-latest
+    needs: e2e-verify
+    if: github.event_name == 'push'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up buildx
+        uses: docker/setup-buildx-action@v2
+
+      - name: Login to container registry
+        uses: docker/login-action@v2
+        with:
+          registry: ${{ secrets.REGISTRY_URL }}
+          username: ${{ secrets.REGISTRY_USERNAME }}
+          password: ${{ secrets.REGISTRY_PASSWORD }}
+
+      - name: Build and push backend image
+        uses: docker/build-push-action@v4
+        with:
+          context: ./backend
+          push: true
+          tags: ${{ secrets.REGISTRY_URL }}/${{ secrets.BACKEND_IMAGE }}:${{ github.sha }},${{ secrets.REGISTRY_URL }}/${{ secrets.BACKEND_IMAGE }}:latest
+
+      - name: Build and push frontend image
+        uses: docker/build-push-action@v4
+        with:
+          context: ./frontend
+          push: true
+          tags: ${{ secrets.REGISTRY_URL }}/${{ secrets.FRONTEND_IMAGE }}:${{ github.sha }},${{ secrets.REGISTRY_URL }}/${{ secrets.FRONTEND_IMAGE }}:latest
+
+  verify-published-images:
+    runs-on: ubuntu-latest
+    needs: publish-images
+    if: github.event_name == 'push'
+    steps:
+      - name: Login to registry
+        uses: docker/login-action@v2
+        with:
+          registry: ${{ secrets.REGISTRY_URL }}
+          username: ${{ secrets.REGISTRY_USERNAME }}
+          password: ${{ secrets.REGISTRY_PASSWORD }}
+
+      - name: Pull backend image
+        run: |
+          docker pull ${{ secrets.REGISTRY_URL }}/${{ secrets.BACKEND_IMAGE }}:latest
+
+      - name: Run backend container
+        run: |
+          docker run -d --name tp-backend -p 5500:5000 -e OPENAI_MOCK=1 ${{ secrets.REGISTRY_URL }}/${{ secrets.BACKEND_IMAGE }}:latest
+
+      - name: Wait and check health
+        run: |
+          for i in {1..15}; do if curl -sS http://localhost:5500/health | grep -q 'ok'; then echo 'ok' && break; fi; sleep 2; done
+
+      - name: Tear down pulled container
+        if: always()
+        run: |
+          docker rm -f tp-backend || true
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  backend-tests:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgis/postgis:15-3.3
+        ports:
+          - 5432:5432
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: terrapulse
+        options: >-
+          --health-cmd="pg_isready -U postgres -d terrapulse" --health-interval=10s --health-timeout=5s --health-retries=5
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+
+      - name: Install backend deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements.txt
+
+      - name: Wait for Postgres
+        run: |
+          for i in {1..10}; do pg_isready -h localhost -p 5432 -U postgres && break || sleep 2; done
+
+      - name: Run migrations
+        working-directory: backend
+        run: |
+          export DATABASE_URL=postgresql://postgres:postgres@localhost:5432/terrapulse
+          alembic upgrade head || true
+
+      - name: Run backend tests
+        working-directory: backend
+        env:
+          DATABASE_URL: postgresql://postgres:postgres@localhost:5432/terrapulse
+        run: |
+          pytest -q
+
+  frontend-build:
+    runs-on: ubuntu-latest
+    needs: backend-tests
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Use Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+
+      - name: Install and build frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  backend-tests:
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: Set up Python

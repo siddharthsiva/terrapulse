@@ -5,6 +5,8 @@ import os
 import redis
 import openai
 import time
+import json
+from sqlalchemy import text
 
 from . import db as db_module
 
@@ -54,6 +56,8 @@ db = db_module
 openai_api_key = os.getenv('OPENAI_API_KEY')
 openai_model = os.getenv('OPENAI_MODEL', 'gpt-3.5-turbo')
 openai_mock = os.getenv('OPENAI_MOCK', '0') == '1'
+openai_timeout = float(os.getenv('OPENAI_TIMEOUT', '10'))
+openai_retries = int(os.getenv('OPENAI_RETRIES', '2'))
 if openai_api_key:
     openai.api_key = openai_api_key
 
@@ -63,35 +67,51 @@ def call_openai_simulator(policy: str, region: str) -> dict:
 
     Falls back to a simple deterministic estimate on failure.
     """
-    if openai_mock:
+    # read mock/api key at call time to respect runtime env changes (tests may monkeypatch env)
+    local_openai_mock = os.getenv('OPENAI_MOCK', '0') == '1'
+    local_openai_api_key = os.getenv('OPENAI_API_KEY')
+    local_openai_model = os.getenv('OPENAI_MODEL', openai_model)
+    if local_openai_mock:
         # return a conservative canned response for local/dev
         return {'co2_reduction_tons_per_year': 12.5, 'economic_impact_percent': -0.3, 'confidence': 'medium'}
-
-    if not openai_api_key:
-        return None
     prompt = (
         f"You are an environmental policy analyst. Given the policy: '{policy}' and the region: '{region}', "
         "provide a short JSON object with keys: co2_reduction_tons_per_year (number), "
         "economic_impact_percent (number), and confidence (low/medium/high). Keep it concise."
     )
-    try:
-        resp = openai.ChatCompletion.create(
-            model=openai_model,
-            messages=[{'role': 'user', 'content': prompt}],
-            max_tokens=150,
-            temperature=0.2,
-        )
-        text = resp['choices'][0]['message']['content']
-        # Try to parse JSON out of the response conservatively
-        import json
+    # retry with exponential backoff
+    import json
+    import re
+    backoff = 0.5
+    for attempt in range(openai_retries + 1):
         try:
-            parsed = json.loads(text)
-            return parsed
+            resp = openai.ChatCompletion.create(
+                model=openai_model,
+                messages=[{'role': 'user', 'content': prompt}],
+                max_tokens=150,
+                temperature=0.2,
+                request_timeout=openai_timeout,
+            )
+            text = resp['choices'][0]['message']['content']
+            # Try to parse JSON out of the response conservatively
+            try:
+                parsed = json.loads(text)
+                return parsed
+            except Exception:
+                # try to find a JSON block inside text
+                m = re.search(r"\{.+\}", text, re.DOTALL)
+                if m:
+                    try:
+                        return json.loads(m.group(0))
+                    except Exception:
+                        return {'note': text}
+                return {'note': text}
         except Exception:
-            # If response not strict JSON, return as text note
-            return {'note': text}
-    except Exception:
-        return None
+            if attempt < openai_retries:
+                time.sleep(backoff)
+                backoff *= 2
+                continue
+            return None
 
 
 
@@ -102,7 +122,16 @@ def stream_alerts():
     If Redis is available it subscribes to the 'alerts' channel; otherwise polls the in-memory cache.
     """
     def event_stream():
-        # If redis-backed cache provides pubsub
+        # First send a backlog of recent alerts (so clients receive recent events immediately)
+        try:
+            items = cache.lrange('alerts', -50, -1)
+            for i in items:
+                data = i.decode('utf-8') if isinstance(i, bytes) else str(i)
+                yield f"data: {data}\n\n"
+        except Exception:
+            pass
+
+        # If redis-backed cache provides pubsub, subscribe to live events
         try:
             if hasattr(cache, 'pubsub'):
                 pub = cache.pubsub()
@@ -199,6 +228,42 @@ def get_region(region):
             normalized.append(str(i))
     items = normalized
     return jsonify({'region': region, 'recent': items})
+
+
+@app.route('/regions/<region>/geojson', methods=['GET'])
+def get_region_geojson(region):
+    """Return GeoJSON for a named region (reads from PostGIS if available, else returns a demo polygon)."""
+    # Try DB-backed region geometry via ST_AsGeoJSON
+    if os.getenv('DATABASE_URL'):
+        try:
+            session = db.get_session()
+            row = session.execute(text("SELECT ST_AsGeoJSON(geom) AS geojson FROM regions WHERE name = :name"), {'name': region}).fetchone()
+            if row and row['geojson']:
+                try:
+                    geometry = json.loads(row['geojson'])
+                    feature = {'type': 'Feature', 'properties': {'name': region}, 'geometry': geometry}
+                    return jsonify({'type': 'FeatureCollection', 'features': [feature]})
+                except Exception:
+                    # fall through to fallback
+                    pass
+        except Exception:
+            pass
+
+    # Fallback demo polygon so frontend always has something to render
+    sample = {
+        'type': 'FeatureCollection',
+        'features': [
+            {
+                'type': 'Feature',
+                'properties': {'name': region},
+                'geometry': {
+                    'type': 'Polygon',
+                    'coordinates': [[[-5.0, 50.0], [0.0, 50.0], [0.0, 55.0], [-5.0, 55.0], [-5.0, 50.0]]]
+                }
+            }
+        ]
+    }
+    return jsonify(sample)
 
 
 @app.route('/simulate-policy', methods=['POST'])

@@ -6,6 +6,7 @@ Create Date: 2025-10-07
 """
 from alembic import op
 import sqlalchemy as sa
+from geoalchemy2 import Geometry
 
 # revision identifiers, used by Alembic.
 revision = '0001_create_regions'
@@ -21,7 +22,7 @@ def upgrade():
         'regions',
         sa.Column('id', sa.Integer(), primary_key=True),
         sa.Column('name', sa.Text(), unique=True, nullable=False),
-        sa.Column('geom', sa.types.UserDefinedType(), nullable=True),
+        sa.Column('geom', Geometry('POLYGON', srid=4326), nullable=True),
     )
 
 

@@ -10,7 +10,11 @@ from alembic import context
 config = context.config
 
 # Interpret the config file for Python logging.
-fileConfig(config.config_file_name)
+try:
+    fileConfig(config.config_file_name)
+except Exception:
+    # alembic.ini may not include logging sections in this scaffold; ignore logging setup
+    pass
 
 # add project path
 import sys

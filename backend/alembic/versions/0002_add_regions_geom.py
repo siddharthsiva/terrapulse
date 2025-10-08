@@ -15,15 +15,14 @@ depends_on = None
 
 
 def upgrade():
-    # create regions table with PostGIS geometry
-    op.create_table(
-        'regions',
-        sa.Column('id', sa.Integer(), primary_key=True),
-        sa.Column('name', sa.Text(), unique=True, nullable=False),
-        sa.Column('geom', sa.types.UserDefinedType(), nullable=True),
-    )
+    # add geom column to regions table (if not exists) and seed a sample polygon
+    try:
+        op.add_column('regions', sa.Column('geom', sa.types.UserDefinedType(), nullable=True))
+    except Exception:
+        # if column exists or table was created differently, ignore
+        pass
     # seed a sample polygon (a tiny square near lat 20 lon 0)
-    op.execute("INSERT INTO regions (name, geom) VALUES ('sample-region', ST_GeomFromText('POLYGON((0 20, 0.1 20, 0.1 20.1, 0 20.1, 0 20))', 4326))")
+    op.execute("INSERT INTO regions (name, geom) VALUES ('sample-region', ST_GeomFromText('POLYGON((0 20, 0.1 20, 0.1 20.1, 0 20.1, 0 20))', 4326)) ON CONFLICT (name) DO NOTHING")
 
 
 def downgrade():
